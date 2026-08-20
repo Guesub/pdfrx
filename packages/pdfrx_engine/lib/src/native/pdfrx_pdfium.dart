@@ -1712,7 +1712,22 @@ class _PdfPagePdfium extends PdfPage {
 
   @override
   Future<PdfPageRawText?> loadText() async {
-    if (document.isDisposed || !isLoaded) return null;
+    // `!isLoaded` intentionally NOT checked here (unlike [loadLinks] below):
+    // the native implementation below does `FPDF_LoadPage(doc, pageNumber - 1)`
+    // directly against the document handle + page number, so it works
+    // regardless of whether the Dart-side [PdfPage] wrapper's progressive-load
+    // state (`isLoaded`) has caught up yet. An unloaded (dummy) page's
+    // `bbLeft`/`bbBottom` are 0, which only offsets `charRects` by a constant
+    // — `fullText` and match character offsets (what text search relies on)
+    // are unaffected. This matters for `useProgressiveLoading: true` search
+    // documents (`PdfTextSearcher._scanPageIntoMatches`, `manual-search-crash`
+    // task): with the old `!isLoaded` guard, `loadText()` returned null for
+    // every not-yet-progressively-loaded page, so scanning had to force a
+    // full-document `FPDF_LoadPage` sweep up front to make pages "loaded" —
+    // real-device measurement (2026-08-20, see `.claude/exec/todo.md`) traced
+    // both a several-second single-worker stall and a memory-cache blowup to
+    // that sweep.
+    if (document.isDisposed) return null;
     return await BackgroundWorker.computeWithArena((arena, params) {
       final doubleSize = sizeOf<Double>();
       final rectBuffer = arena<Double>(4);
