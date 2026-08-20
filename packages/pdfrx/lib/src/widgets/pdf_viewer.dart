@@ -265,8 +265,14 @@ class _PdfViewerState extends State<PdfViewer>
   // Changes to the stream rebuilds the viewer
   final _updateStream = BehaviorSubject<Matrix4>();
 
-  /// page-number keyed cache of extracted text
+  /// page-number keyed cache of extracted text, LRU-bounded to [_textCacheMaxEntries]
+  /// entries (TD-MANUAL-10: per-page structured text can run tens to hundreds of KB on
+  /// large documents, so an unbounded cache can grow to several MB). Entries are kept in
+  /// least-recently-used-first order; see [_textCacheTouch] and [_textCacheEvictIfNeeded].
   final _textCache = <int, PdfPageText?>{};
+
+  /// Max pages kept in [_textCache] before least-recently-used eviction.
+  static const _textCacheMaxEntries = 64;
   Timer? _textSelectionChangedDebounceTimer;
   final double _hitTestMargin = 3.0;
 
@@ -1638,7 +1644,7 @@ class _PdfViewerState extends State<PdfViewer>
   PdfPageText? _getCachedTextOrDelayLoadText(int pageNumber, {void Function()? onTextLoaded, bool invalidate = true}) {
     final page = _document!.pages[pageNumber - 1];
     if (!page.isLoaded) return null;
-    if (_textCache.containsKey(pageNumber)) return _textCache[pageNumber];
+    if (_textCache.containsKey(pageNumber)) return _textCacheTouch(pageNumber);
     if (onTextLoaded == null && invalidate) {
       onTextLoaded = _invalidate;
     }
@@ -1649,18 +1655,39 @@ class _PdfViewerState extends State<PdfViewer>
   Future<PdfPageText?> _loadTextAsync(int pageNumber, {void Function()? onTextLoaded}) async {
     final page = _document!.pages[pageNumber - 1];
     if (!page.isLoaded) return null;
-    if (_textCache.containsKey(pageNumber)) return _textCache[pageNumber]!;
+    if (_textCache.containsKey(pageNumber)) return _textCacheTouch(pageNumber)!;
     return await synchronized(() async {
-      if (_textCache.containsKey(pageNumber)) return _textCache[pageNumber]!;
+      if (_textCache.containsKey(pageNumber)) return _textCacheTouch(pageNumber)!;
       final page = _document!.pages[pageNumber - 1];
       if (!page.isLoaded) return null;
       final text = await page.loadStructuredText();
       _textCache[pageNumber] = text;
+      _textCacheEvictIfNeeded();
       if (onTextLoaded != null) {
         onTextLoaded();
       }
       return text;
     });
+  }
+
+  /// Moves [pageNumber]'s entry to the most-recently-used position (end of the
+  /// insertion-ordered [_textCache]) and returns its value. Caller must ensure the key
+  /// exists.
+  PdfPageText? _textCacheTouch(int pageNumber) {
+    final text = _textCache.remove(pageNumber);
+    _textCache[pageNumber] = text;
+    return text;
+  }
+
+  /// Evicts the least-recently-used entries (earliest in insertion order) until
+  /// [_textCache] is within [_textCacheMaxEntries]. Safe against concurrent selection
+  /// state: [_selA]/[_selB]/[_textSelA]/[_textSelB] hold direct [PdfPageText] fragment
+  /// references, not cache lookups, so eviction doesn't invalidate an active selection —
+  /// a later repaint/hit-test simply reloads the evicted page's text on cache miss.
+  void _textCacheEvictIfNeeded() {
+    while (_textCache.length > _textCacheMaxEntries) {
+      _textCache.remove(_textCache.keys.first);
+    }
   }
 
   bool _hitTestForTextSelection(ui.Offset position) {
